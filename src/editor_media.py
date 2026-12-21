@@ -115,7 +115,7 @@ class PreviewAudio(QObject):
             try:
                 self.sink.stop()
             except Exception:
-                pass
+                E.swallow("L117")
             self.sink.deleteLater()
         self.sink, self.io = None, None
 

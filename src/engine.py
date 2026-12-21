@@ -6,6 +6,13 @@ Gồm: SRT, FFmpeg, dịch DeepSeek, Whisper, Demucs, Edge-TTS (TTSBuilder), Sma
 Được dùng chung bởi:
     app.py           - giao diện CustomTkinter (from engine import *)
     editor_core.py   - Audio Editor (PySide6): chỉ import engine, không kéo theo tkinter/customtkinter/PIL.
+
+Lệnh phụ (chạy trong thư mục chứa engine.py):
+    python engine.py azure-set <vùng>   lưu khóa Azure Speech (TTS dự phòng khi Edge-TTS hỏng) vd: southeastasia
+    python engine.py cleanup [ngày] [--dry]   dọn phần nặng, tạo lại được, của video không dùng quá <ngày> (mặc định 60)
+    python engine.py logs               in đường dẫn file nhật ký lỗi
+Biến môi trường: VTP_HOME (thư mục dữ liệu), VTP_FFMPEG_DIR (thư mục ffmpeg), AZURE_TTS_KEY/REGION,
+settings.json: "cache_max_age_days" (0 = tắt dọn tự động), "ffmpeg_dir".
 """
 import os
 import sys
@@ -28,15 +35,11 @@ if hasattr(os, 'add_dll_directory'):
     except Exception:
         pass
 # ------------------------------------------------------------------
-# Ép nạp đường dẫn FFmpeg vào PATH của Python
-os.environ["PATH"] = r"C:\ffmpeg\bin" + os.pathsep + os.environ.get("PATH", "")
-
 import re
 import json
 import time
 import wave
 import base64
-import queue
 import shutil
 import random
 import hashlib
@@ -54,7 +57,7 @@ except ImportError:
     num2words = None
 
 APP_NAME = "Video Tool Pro v3"
-APP_DIR = Path.home() / ".video_tool_pro"
+APP_DIR = Path(os.environ.get("VTP_HOME") or (Path.home() / ".video_tool_pro"))
 WORK_ROOT = APP_DIR / "work"
 SETTINGS_FILE = APP_DIR / "settings.json"
 TTS_SR = 24000
@@ -64,6 +67,83 @@ NO_WINDOW = subprocess.CREATE_NO_WINDOW if IS_WIN else 0
 
 class Cancelled(Exception):
     """Người dùng bấm Hủy."""
+
+# ============================================================ NHẬT KÝ LỖI RA FILE
+import logging
+import logging.handlers
+
+LOG_DIR = APP_DIR / "logs"
+LOG_FILE = LOG_DIR / "app.log"
+log = logging.getLogger("vtp")
+
+
+def setup_logging():
+    """Ghi nhật ký xoay vòng (1MB x 4 file) vào ~/.video_tool_pro/logs/app.log. Gọi nhiều lần cũng an toàn."""
+    if log.handlers:
+        return LOG_FILE
+    log.setLevel(logging.DEBUG)
+    log.propagate = False
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        h = logging.handlers.RotatingFileHandler(LOG_FILE, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+        h.setFormatter(logging.Formatter("%(asctime)s %(levelname)-7s %(message)s", "%Y-%m-%d %H:%M:%S"))
+        log.addHandler(h)
+    except OSError:
+        log.addHandler(logging.NullHandler())
+    return LOG_FILE
+
+
+def swallow(where=""):
+    """Dùng trong `except` cố ý bỏ qua lỗi: vẫn ghi dấu vết (kèm traceback) để chẩn đoán sau."""
+    log.debug("bỏ qua lỗi tại %s", where, exc_info=True)
+
+
+def log_exception(where=""):
+    log.error("lỗi tại %s", where, exc_info=True)
+
+
+def file_log(msg):
+    log.info(str(msg).replace("\n", " ⏎ ")[:2000])
+
+
+def install_excepthooks():
+    """Mọi lỗi không bắt được (luồng chính / luồng nền) đều được ghi vào app.log."""
+    def _main(et, ev, tb):
+        log.critical("lỗi không bắt được", exc_info=(et, ev, tb))
+        sys.__excepthook__(et, ev, tb)
+
+    def _thread(args):
+        log.critical("lỗi không bắt được ở luồng %s", getattr(args.thread, "name", "?"),
+                     exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
+    sys.excepthook = _main
+    threading.excepthook = _thread
+
+
+setup_logging()
+
+
+def setup_ffmpeg_path():
+    """Đưa thư mục ffmpeg lên ĐẦU PATH nếu có. Ưu tiên: biến môi trường VTP_FFMPEG_DIR, settings.json["ffmpeg_dir"],
+    rồi C:\\ffmpeg\\bin (Windows). Chỉ thêm khi thư mục thật sự tồn tại và chứa ffmpeg (trước đây chèn vô điều kiện)."""
+    cands = [os.environ.get("VTP_FFMPEG_DIR", "")]
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            cands.append(str(json.load(f).get("ffmpeg_dir", "")))
+    except Exception:
+        swallow("settings.ffmpeg_dir")
+    if IS_WIN:
+        cands.append(r"C:\ffmpeg\bin")
+    exe = "ffmpeg.exe" if IS_WIN else "ffmpeg"
+    for d in cands:
+        if d and os.path.isfile(os.path.join(d, exe)):
+            parts = os.environ.get("PATH", "").split(os.pathsep)
+            if d not in parts:
+                os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            return d
+    return None
+
+
+FFMPEG_DIR = setup_ffmpeg_path()
 
 # ============================================================ NGÔN NGỮ / GIỌNG
 SOURCE_LANGS = {"Tự nhận diện": None, "Trung (zh)": "zh", "Anh (en)": "en",
@@ -135,43 +215,115 @@ def save_json(path, data):
         json.dump(data, f, ensure_ascii=False, indent=2)
     os.replace(tmp, path)
 
-def get_saved_api_key():
-    env = os.environ.get("DEEPSEEK_API_KEY", "").strip()
-    if env:
-        return env
+def _dpapi(data, protect):
+    """Mã hóa/giải mã bằng Windows DPAPI (gắn với tài khoản Windows hiện tại). Ném lỗi nếu không phải Windows."""
+    import ctypes
+    from ctypes import wintypes
+
+    class BLOB(ctypes.Structure):
+        _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
+    buf = ctypes.create_string_buffer(data, len(data))
+    bin_ = BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+    bout = BLOB()
+    crypt32, kernel32 = ctypes.windll.crypt32, ctypes.windll.kernel32
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    fn = crypt32.CryptProtectData if protect else crypt32.CryptUnprotectData
+    if not fn(ctypes.byref(bin_), None, None, None, None, 0, ctypes.byref(bout)):
+        raise OSError("DPAPI thất bại")
+    try:
+        return ctypes.string_at(bout.pbData, bout.cbData)
+    finally:
+        kernel32.LocalFree(ctypes.cast(bout.pbData, ctypes.c_void_p))
+
+
+def _secret_fields(name):
+    return ("api_key_dpapi", "api_key_b64") if name == "deepseek" else (f"secret_{name}_dpapi", f"secret_{name}_b64")
+
+
+def secret_get(name):
+    """Đọc khóa: keyring -> DPAPI -> base64 cũ (tự nâng cấp lên cách an toàn hơn nếu được)."""
     try:
         import keyring
-        k = keyring.get_password(APP_NAME, "deepseek")
+        k = keyring.get_password(APP_NAME, name)
         if k:
             return k
     except Exception:
-        pass
-    raw = load_json(SETTINGS_FILE).get("api_key_b64", "")
-    try:
-        return base64.b64decode(raw).decode("utf-8") if raw else ""
-    except Exception:
-        return ""
+        swallow("secret_get.keyring")
+    f_dp, f_b64 = _secret_fields(name)
+    st = load_json(SETTINGS_FILE)
+    if st.get(f_dp):
+        try:
+            return _dpapi(base64.b64decode(st[f_dp]), False).decode("utf-8")
+        except Exception:
+            swallow("secret_get.dpapi")
+    raw = st.get(f_b64, "")
+    if raw:
+        try:
+            val = base64.b64decode(raw).decode("utf-8")
+        except Exception:
+            swallow("secret_get.b64")
+            return ""
+        if secret_set(name, val) != "file-weak":          # nâng cấp khóa cũ (base64) lên nơi an toàn hơn
+            log.info("đã nâng cấp nơi lưu khóa '%s' từ base64 lên bảo mật hơn", name)
+        return val
+    return ""
 
-def store_api_key(key):
+
+def secret_set(name, value):
+    """Trả về nơi lưu: 'keyring' | 'dpapi' | 'file-weak' (chỉ base64, KHÔNG an toàn)."""
+    f_dp, f_b64 = _secret_fields(name)
     try:
         import keyring
-        keyring.set_password(APP_NAME, "deepseek", key)
+        keyring.set_password(APP_NAME, name, value)
+        st = load_json(SETTINGS_FILE)
+        st.pop(f_dp, None)
+        st.pop(f_b64, None)
+        save_json(SETTINGS_FILE, st)
         return "keyring"
     except Exception:
-        s = load_json(SETTINGS_FILE)
-        s["api_key_b64"] = base64.b64encode(key.encode("utf-8")).decode("ascii")
-        save_json(SETTINGS_FILE, s)
-        return "file"
+        swallow("secret_set.keyring")
+    st = load_json(SETTINGS_FILE)
+    try:
+        st[f_dp] = base64.b64encode(_dpapi(value.encode("utf-8"), True)).decode("ascii")
+        st.pop(f_b64, None)
+        where = "dpapi"
+    except Exception:
+        swallow("secret_set.dpapi")
+        st[f_b64] = base64.b64encode(value.encode("utf-8")).decode("ascii")
+        where = "file-weak"
+        log.warning("khóa '%s' chỉ được lưu dạng base64 (không mã hóa): hãy cài keyring (pip install keyring)", name)
+    save_json(SETTINGS_FILE, st)
+    try:
+        os.chmod(SETTINGS_FILE, 0o600)                    # chỉ chủ sở hữu đọc được (Linux/macOS)
+    except OSError:
+        swallow("secret_set.chmod")
+    return where
 
-def forget_api_key():
+
+def secret_forget(name):
     try:
         import keyring
-        keyring.delete_password(APP_NAME, "deepseek")
+        keyring.delete_password(APP_NAME, name)
     except Exception:
-        pass
-    s = load_json(SETTINGS_FILE)
-    s.pop("api_key_b64", None)
-    save_json(SETTINGS_FILE, s)
+        swallow("secret_forget.keyring")
+    st = load_json(SETTINGS_FILE)
+    for k in _secret_fields(name):
+        st.pop(k, None)
+    save_json(SETTINGS_FILE, st)
+
+
+def get_saved_api_key():
+    env = os.environ.get("DEEPSEEK_API_KEY", "").strip()
+    return env or secret_get("deepseek")
+
+
+def store_api_key(key):
+    where = secret_set("deepseek", key)
+    return "file" if where == "file-weak" else where
+
+
+def forget_api_key():
+    secret_forget("deepseek")
 
 # ============================================================ SRT
 TIME_RE = re.compile(r"(\d{1,2}):(\d{1,2}):(\d{1,2})[,.](\d{1,3})\s*-+>\s*(\d{1,2}):(\d{1,2}):(\d{1,2})[,.](\d{1,3})")
@@ -299,7 +451,7 @@ def probe_video(path):
     try:
         info["duration"] = float(data.get("format", {}).get("duration", 0) or 0)
     except ValueError:
-        pass
+        swallow("L301")
     for s in data.get("streams", []):
         if s.get("codec_type") == "video" and not info["width"]:
             info["width"], info["height"] = int(s.get("width", 0)), int(s.get("height", 0))
@@ -307,12 +459,12 @@ def probe_video(path):
                 a, b = s.get("avg_frame_rate", "25/1").split("/")
                 info["fps"] = float(a) / float(b) if float(b) else 25.0
             except Exception:
-                pass
+                swallow("L309")
             if not info["duration"]:
                 try:
                     info["duration"] = float(s.get("duration", 0) or 0)
                 except ValueError:
-                    pass
+                    swallow("L314")
         elif s.get("codec_type") == "audio":
             info["has_audio"] = True
     if not info["width"]:
@@ -335,7 +487,7 @@ def run_ffmpeg(args, total_sec=None, progress=None, cancel=None, log_path=None, 
                     us = int(line.split("=", 1)[1])
                     progress(min(0.999, max(0.0, us / 1e6 / total_sec)))
                 except ValueError:
-                    pass
+                    swallow("L337")
         proc.wait()
     except BaseException:
         if proc.poll() is None:
@@ -383,7 +535,7 @@ def ffmpeg_to_wav(src, dst, sr, channels, cancel=None, extra=None):
     try:
         os.remove(str(dst) + ".log")
     except OSError:
-        pass
+        swallow("L385")
 
 def read_wav_mono_float(path):
     with wave.open(str(path), "rb") as w:
@@ -483,13 +635,14 @@ def parse_json_loose(text):
     try:
         return json.loads(text)
     except Exception:
-        pass
+        swallow("L485")
     for open_c, close_c in (("{", "}"), ("[", "]")):
         a, b = text.find(open_c), text.rfind(close_c)
         if a != -1 and b > a:
             try:
                 return json.loads(text[a:b + 1])
             except Exception:
+                swallow("L492")
                 continue
     raise ValueError("AI không trả về JSON hợp lệ")
 
@@ -645,6 +798,7 @@ class APIErrorHandler:
                 with socket.create_connection(host, timeout=4):
                     return True
             except OSError:
+                swallow("L647")
                 continue
         return False
 
@@ -752,7 +906,7 @@ class Translator:
             try:
                 resp.close()
             except Exception:
-                pass
+                swallow("L754")
         content = "".join(parts).strip()
         if not content:
             raise ValueError("AI trả về nội dung rỗng")
@@ -911,6 +1065,7 @@ class Translator:
                         try:
                             commit(int(it["id"]), str(it["text"]))
                         except Exception:
+                            swallow("L913")
                             continue
                     if isinstance(data, dict) and isinstance(data.get("glossary"), dict):
                         for k, v in data["glossary"].items():
@@ -961,7 +1116,7 @@ class Translator:
                 try:
                     out[int(it["id"])] = _one_line(it["text"])
                 except Exception:
-                    pass
+                    swallow("L963")
         return out
 
 # ============================================================ WHISPER
@@ -1087,9 +1242,9 @@ def decode_segment(path, tempo=1.0):
             if chunks:
                 return np.concatenate(chunks).astype(np.float32, copy=False)
         except ImportError:
-            pass
+            swallow("L1089")
         except Exception:
-            pass
+            swallow("L1091")
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-i", str(path)]
     if abs(tempo - 1.0) > 0.01:
         args += ["-filter:a", f"atempo={tempo:.4f}"]
@@ -1214,6 +1369,35 @@ def cut_by_gaps(a, gaps):
     pts.append(a.size)
     return [apply_micro_fade(a[pts[i]:pts[i + 1]]) for i in range(len(pts) - 1)]
 
+def azure_settings():
+    """(khóa, vùng) của Azure Speech nếu đã cấu hình: biến AZURE_TTS_KEY/AZURE_TTS_REGION hoặc
+    `python engine.py azure-set <vùng>`; ngược lại None (không dùng dự phòng)."""
+    key = os.environ.get("AZURE_TTS_KEY", "").strip() or secret_get("azure_tts")
+    region = os.environ.get("AZURE_TTS_REGION", "").strip() or str(load_json(SETTINGS_FILE).get("azure_tts_region", ""))
+    return (key, region) if key and (region or os.environ.get("AZURE_TTS_ENDPOINT")) else None
+
+
+def azure_fetch(text, voice, rate_s, pitch_s, az, timeout=30):
+    """Gọi Azure Speech REST (cùng tên giọng Neural với Edge). Chỉ dùng cho câu lẻ (không có mốc từ để cắt lô)."""
+    import urllib.request
+    from xml.sax.saxutils import escape
+    key, region = az
+    lang = "-".join(voice.split("-")[:2]) or "en-US"
+    attrs = (f' rate="{rate_s}"' if rate_s else "") + (f' pitch="{pitch_s}"' if pitch_s else "")
+    inner = f"<prosody{attrs}>{escape(text)}</prosody>" if attrs else escape(text)
+    ssml = (f"<speak version='1.0' xml:lang='{lang}' xmlns='http://www.w3.org/2001/10/synthesis'>"
+            f"<voice name='{voice}'>{inner}</voice></speak>")
+    url = os.environ.get("AZURE_TTS_ENDPOINT") or f"https://{region}.tts.speech.microsoft.com/cognitiveservices/v1"
+    req = urllib.request.Request(url, data=ssml.encode("utf-8"), method="POST", headers={
+        "Ocp-Apim-Subscription-Key": key, "Content-Type": "application/ssml+xml",
+        "X-Microsoft-OutputFormat": "audio-24khz-48kbitrate-mono-mp3", "User-Agent": "VideoToolPro"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        data = r.read()
+    if len(data) < 500:
+        raise RuntimeError("Azure trả về âm thanh rỗng")
+    return data
+
+
 async def edge_fetch(text, voice, rate_s, pitch_s, proxy, deadline, want_bounds):
     """Gọi Edge TTS với tham số làm sạch, tránh lỗi parameters khi pitch=0Hz."""
     import edge_tts
@@ -1234,6 +1418,7 @@ async def edge_fetch(text, voice, rate_s, pitch_s, proxy, deadline, want_bounds)
                 comm = edge_tts.Communicate(text, voice, **kw, **extra)
                 break
             except TypeError:
+                swallow("L1236")
                 continue
         if comm is None:
             raise RuntimeError("Không khởi tạo được edge_tts.Communicate")
@@ -1256,9 +1441,12 @@ async def edge_fetch(text, voice, rate_s, pitch_s, proxy, deadline, want_bounds)
         try:
             await asyncio.wait({task}, timeout=5)
         except Exception:
-            pass
+            swallow("L1258")
         raise asyncio.TimeoutError(f"quá {deadline:.0f}s không phản hồi")
     return task.result()
+
+_SPILLED = np.zeros(0, dtype=np.float32)      # dấu hiệu: audio của câu này nằm trên đĩa (cache), nạp lại khi cần
+
 
 class TTSBuilder:
     GAP = 0.05
@@ -1298,7 +1486,7 @@ class TTSBuilder:
                 if q.is_file() and q.stat().st_size > 500:
                     return q
             except OSError:
-                pass
+                swallow("L1300")
         return None
 
     def _synth_all(self, items, progress):
@@ -1321,6 +1509,9 @@ class TTSBuilder:
                 todo.append(it)
 
         total = max(1, len(seen))
+        if seen:
+            self.rep.status(f"🎙 Giọng đọc: {len(seen) - len(todo)} câu dùng cache · gọi mới {len(todo)} câu"
+                            + (f"  (Azure dự phòng: {'có' if azure_settings() else 'chưa cấu hình'})" if todo else ""), "#00d2ff")
         state = {"done": len(seen) - len(todo), "fail": None, "last_ok": time.monotonic(), "warned_align": False}
         gate = {"until": 0.0, "streak": 0, "level": 0, "next": 0.0}
 
@@ -1395,7 +1586,7 @@ class TTSBuilder:
                 try:
                     os.remove(tmp)
                 except OSError:
-                    pass
+                    swallow("L1397")
             gaps = align_batch([it["speak"] for it in job["items"]], bounds, a.size / TTS_SR)
             if gaps is None:
                 raise _AlignFail()
@@ -1409,14 +1600,15 @@ class TTSBuilder:
                 write_wav_mono(tw, p, TTS_SR)
                 os.replace(tw, wp)
 
-        async def run_job(job, sem):
+        async def run_job_edge(job, sem, tries=3):
             loop = asyncio.get_running_loop()
-            tries = 3 if job["batch"] else 3
             async with sem:
                 for attempt in range(tries):
                     check()
                     if time.monotonic() - state["last_ok"] > STALL:
                         return False
+                    if az and not job["batch"] and (state.get("azure_first") or time.monotonic() < gate["until"]):
+                        return "AZURE"                  # Edge đang nghỉ/lỗi liên tục: khỏi chờ, dùng Azure ngay
                     await cooldown_wait()
                     if all(self._cached(it["voice"], it["speak"]) for it in job["items"]):
                         return True
@@ -1453,6 +1645,47 @@ class TTSBuilder:
                         gate_fail(e)
                         await sleep_c(min(15, 2 ** attempt) + random.uniform(0.2, 0.8))
             return False
+
+        az = azure_settings()                           # None nếu không cấu hình TTS dự phòng
+
+        async def azure_job(job):
+            loop = asyncio.get_running_loop()
+            it = job["items"][0]
+            try:
+                check()
+                data = await loop.run_in_executor(None, lambda: azure_fetch(it["speak"], it["voice"], rate_s, pitch_s, az))
+                store_single(it, data)
+            except Cancelled:
+                raise
+            except Exception as e:
+                swallow("azure_job")
+                self.rep.log(f"⚠ TTS dự phòng (Azure) cũng lỗi: {str(e)[:80]}")
+                return False
+            state["done"] += 1
+            state["last_ok"] = time.monotonic()
+            progress(min(1.0, state["done"] / total))
+            return True
+
+        async def run_job(job, sem):
+            """Edge-TTS trước; câu lẻ lỗi hẳn (hoặc Edge đang nghỉ chống giới hạn) thì chuyển sang Azure nếu có cấu hình.
+            Quyết định được đưa ra SAU khi giành được lượt chạy, nên các câu xếp hàng phía sau đi thẳng Azure, không chờ."""
+            single_az = bool(az) and not job["batch"]
+            # có Azure dự phòng thì chỉ thử Edge 2 lần cho câu lẻ (không chờ cả chuỗi lùi 1s+2s+4s và đợt nghỉ 15-60s)
+            ok = await run_job_edge(job, sem, 2 if single_az else 3)
+            if ok is True or not single_az:
+                return ok
+            if all(self._cached(it["voice"], it["speak"]) for it in job["items"]):
+                return True
+            ok = await azure_job(job)
+            if ok:
+                state["edge_fails"] = state.get("edge_fails", 0) + 1
+                if not state.get("azure_warned"):
+                    state["azure_warned"] = True
+                    self.rep.log("ℹ Edge-TTS lỗi -> dùng Azure Speech dự phòng cho các câu này.")
+                if state["edge_fails"] >= 3 and not state.get("azure_first"):
+                    state["azure_first"] = True
+                    self.rep.log("ℹ Edge-TTS lỗi liên tiếp -> chuyển hẳn sang Azure cho phần còn lại.")
+            return ok
 
         async def run_jobs(jobs, n):
             sem = asyncio.Semaphore(n)
@@ -1548,11 +1781,11 @@ class TTSBuilder:
                     if left_tasks:
                         loop.run_until_complete(asyncio.wait(left_tasks, timeout=5))
                 except Exception:
-                    pass
+                    swallow("L1550")
                 try:
                     loop.close()
                 except Exception:
-                    pass
+                    swallow("L1554")
         check_cancel(self.cancel)
         missing = unresolved(todo)
         if missing:
@@ -1563,7 +1796,10 @@ class TTSBuilder:
                 f"Cách xử lý: đợi vài phút rồi bấm render lại (file đã có cache sẽ được tái sử dụng).")
         self.rep.log(f"✓ TTS hoàn tất: {len(seen)} câu duy nhất; cache được giữ lại.")
 
+    AUDIO_RAM_BUDGET = 300 * 1024 * 1024      # byte audio giữ sẵn trong RAM; phần vượt được nạp lại từ cache khi ghép
+
     def _load(self, items):
+        used = 0
         for it in items:
             if not it["speak"]:
                 it["audio"] = None
@@ -1573,8 +1809,12 @@ class TTSBuilder:
             it["lead"], it["tail"], _v = silence_info(raw)
             a = trim_silence(raw)
             it["voiced"] = silence_info(a)[2]
-            it["audio"] = a
             it["dur"] = a.size / TTS_SR
+            if used + a.nbytes <= self.AUDIO_RAM_BUDGET:
+                it["audio"] = a
+                used += a.nbytes
+            else:
+                it["audio"] = _SPILLED                # có audio nhưng không giữ trong RAM (dự án rất dài)
 
     def _plan(self, items, video_dur):
         max_speed = float(self.cfg["max_speed"])
@@ -1666,7 +1906,7 @@ class TTSBuilder:
                     try:
                         save_json(sh_path, sh_cache)
                     except Exception:
-                        pass
+                        swallow("L1668")
                 changed = 0
                 for it in over:
                     t = new.get(it["cue"]["id"])
@@ -1689,7 +1929,7 @@ class TTSBuilder:
         for k, it in enumerate(act):
             check_cancel(self.cancel)
             a = it["audio"]
-            if it["speed"] > 1.01:
+            if it["speed"] > 1.01 or a is _SPILLED:
                 a = trim_silence(decode_segment(self._cached(it["voice"], it["speak"]), it["speed"]))
             rms = float(np.sqrt(np.mean(a ** 2))) if a.size else 0.0
             if rms > 1e-5:
@@ -2154,7 +2394,7 @@ def render_video(cfg, cues, report, tts_master, bgm_src, mode, out_path, rep, ca
         try:
             tmp_out.unlink()
         except OSError:
-            pass
+            swallow("L2156")
         raise
     if not tmp_out.exists() or tmp_out.stat().st_size < 10000:
         raise RuntimeError("Render xong nhưng file đầu ra rỗng/hỏng.")
@@ -2207,7 +2447,7 @@ def build_qa_report(cfg, cues, report, out_path, mode, notes):
         rp = Path(out_path).with_suffix(".baocao.txt")
         rp.write_text(text, encoding="utf-8")
     except Exception:
-        pass
+        swallow("L2209")
     return text
 
 # ============================================================ PIPELINE
@@ -2356,7 +2596,7 @@ class Pipeline:
                 try:
                     (work / n).unlink()
                 except OSError:
-                    pass
+                    swallow("L2358")
         rep.progress(1.0, "Hoàn tất 100%")
         return out_path, qa, cues2
 
@@ -2370,3 +2610,66 @@ class ScaledReporter(Reporter):
         self.base.status(self.prefix + msg, color)
     def progress(self, frac, label=""):
         self.base.progress(self.lo + (self.hi - self.lo) * frac, f"{self.prefix}{label}")
+
+
+# ============================================================ DỌN CACHE CŨ
+HEAVY_DIRS = ("tts_cache", "demucs")           # thư mục lớn, tạo lại được. KHÔNG bao giờ đụng vào editor/ (chỉnh sửa tay)
+HEAVY_FILES = ("source_44k.wav", "tts_master.wav")
+
+
+def cleanup_old_cache(max_age_days=60, now=None, dry_run=False):
+    """Xóa phần nặng, tạo lại được (giọng cache, Demucs, wav tạm) của các video không đụng tới > max_age_days.
+    Giữ nguyên dự án Editor, project.json, báo cáo. Trả về (số thư mục đã dọn, số byte giải phóng)."""
+    if not max_age_days or not WORK_ROOT.exists():
+        return 0, 0
+    now = now or time.time()
+    cut = now - max_age_days * 86400
+    n_dirs, freed = 0, 0
+    for d in WORK_ROOT.iterdir():
+        if not d.is_dir():
+            continue
+        try:
+            newest = max((f.stat().st_mtime for f in d.rglob("*") if f.is_file()), default=d.stat().st_mtime)
+        except OSError:
+            swallow("cleanup.scan")
+            continue
+        if newest > cut:
+            continue
+        hit = False
+        for name in HEAVY_DIRS:
+            t = d / name
+            if t.is_dir():
+                sz = sum(f.stat().st_size for f in t.rglob("*") if f.is_file())
+                freed += sz
+                hit = True
+                if not dry_run:
+                    shutil.rmtree(t, ignore_errors=True)
+        for name in HEAVY_FILES:
+            t = d / name
+            if t.is_file():
+                freed += t.stat().st_size
+                hit = True
+                if not dry_run:
+                    t.unlink()
+        n_dirs += 1 if hit else 0
+    if n_dirs and not dry_run:
+        log.info("dọn cache cũ: %d thư mục, giải phóng %.1f MB", n_dirs, freed / 1048576)
+    return n_dirs, freed
+
+
+if __name__ == "__main__":
+    import getpass
+    a = sys.argv[1:]
+    if a[:1] == ["azure-set"] and len(a) == 2:
+        st = load_json(SETTINGS_FILE)
+        st["azure_tts_region"] = a[1]
+        save_json(SETTINGS_FILE, st)
+        print("Đã lưu vùng:", a[1], "| nơi lưu khóa:", secret_set("azure_tts", getpass.getpass("Dán khóa Azure Speech (ẩn khi gõ): ").strip()))
+    elif a[:1] == ["cleanup"]:
+        days = int(a[1]) if len(a) > 1 else 60
+        n, fr = cleanup_old_cache(days, dry_run="--dry" in a)
+        print(f"{n} thư mục, {fr / 1048576:.1f} MB", "(chạy thử, chưa xóa)" if "--dry" in a else "đã giải phóng")
+    elif a[:1] == ["logs"]:
+        print(LOG_FILE)
+    else:
+        print("Dùng:  python engine.py azure-set <vùng, vd southeastasia> | cleanup [số ngày] [--dry] | logs")

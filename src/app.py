@@ -17,6 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from engine import *          # noqa: F401,F403  (toàn bộ lõi xử lý; engine tự nạp DLL PyTorch/NVIDIA + PATH ffmpeg)
+import asyncio, queue, shutil, subprocess, threading, time   # dùng tường minh, không dựa vào `import *`
 
 # ============================================================ GIAO DIỆN
 import tkinter as tk
@@ -65,14 +66,14 @@ class AudioPlayer:
             if self.proc and self.proc.poll() is None:
                 self.proc.kill()
         except Exception:
-            pass
+            swallow("L67")
         self.proc = None
         if IS_WIN:
             try:
                 import winsound
                 winsound.PlaySound(None, winsound.SND_PURGE)
             except Exception:
-                pass
+                swallow("L74")
 
     def play(self, path):
         self.stop()
@@ -307,7 +308,7 @@ class SmartSyncWindow(ctk.CTkToplevel):
             total = max(1, bb[3] - bb[1])
             canvas.yview_moveto(max(0.0, (card.winfo_y() - 8) / total))
         except Exception:
-            pass
+            swallow("L309")
 
     # ------------------------------------------------------------ thao tác
     def _post(self, fn):
@@ -513,7 +514,7 @@ class SmartSyncWindow(ctk.CTkToplevel):
         try:
             self.destroy()
         except Exception:
-            pass
+            swallow("L515")
 
 def analysis_dur(analysis):
     return analysis.get("duration") or 0.0
@@ -534,8 +535,10 @@ class UIReporter(Reporter):
     def __init__(self, app):
         self.app = app
     def log(self, msg):
+        file_log(msg)                                  # mọi log của pipeline cũng được ghi ra app.log
         self.app.q.put(("log", msg))
     def status(self, msg, color="#00ff88"):
+        file_log(msg)
         self.app.q.put(("status", msg, color))
         self.app.q.put(("log", msg))
     def progress(self, frac, label=""):
@@ -578,6 +581,7 @@ class VideoReupApp(ctk.CTk):
         self.after(40, self._drain)
         self.after(30000, self._autosave_tick)
         self.after(300, self._startup_checks)
+        self.after(8000, self._bg_cleanup)
 
     def _make_vars(self):
         def S(n, v): self.vars[n] = tk.StringVar(value=v)
@@ -682,7 +686,7 @@ class VideoReupApp(ctk.CTk):
         val.pack(side="right")
         def upd(*_):
             try: val.configure(text=fmt.format(var.get()))
-            except Exception: pass
+            except Exception: swallow("L685")
         var.trace_add("write", upd)
         upd()
         sl = ctk.CTkSlider(parent, from_=lo, to=hi, number_of_steps=steps, variable=var, command=command,
@@ -711,7 +715,7 @@ class VideoReupApp(ctk.CTk):
             p = resolve_output_path(self.video_path, self.vars["out_dir"].get(), self.vars["out_name"].get())
             self.lbl_outpath.configure(text=f"➜ {p}")
         except Exception:
-            pass
+            swallow("L713")
 
     # ------------------------------------------------------------ dựng giao diện
     def _build_ui(self):
@@ -1029,7 +1033,7 @@ class VideoReupApp(ctk.CTk):
                 elif kind == "call":
                     item[1]()
         except queue.Empty:
-            pass
+            swallow("L1031")
         if pend_partial:
             self._stream_set(pend_partial[0], pend_partial[1], "tr_live")
         self.after(40, self._drain)
@@ -1153,7 +1157,7 @@ class VideoReupApp(ctk.CTk):
         if p.returncode not in (0, None):
             tail = ""
             try: tail = Path(self._editor_log).read_text(encoding="utf-8", errors="replace")[-700:]
-            except Exception: pass
+            except Exception: swallow("L1156")
             messagebox.showerror("Audio Editor thoát với lỗi", f"Mã lỗi {p.returncode}\n\n{tail}")
             return
         self.import_editor_export(auto=True)
@@ -1179,6 +1183,24 @@ class VideoReupApp(ctk.CTk):
         for b in self.busy_buttons:
             b.configure(state="disabled" if busy else "normal")
         self.btn_cancel.configure(state="normal" if busy else "disabled")
+
+    def report_callback_exception(self, exc, val, tb):
+        """Lỗi trong callback giao diện Tk: ghi vào app.log (Tk mặc định chỉ in ra console ẩn)."""
+        log.error("lỗi giao diện", exc_info=(exc, val, tb))
+        traceback.print_exception(exc, val, tb)
+
+    def _bg_cleanup(self):
+        def work():
+            days = load_json(SETTINGS_FILE).get("cache_max_age_days", 60)     # 0 = tắt dọn tự động
+            try:
+                n, freed = cleanup_old_cache(int(days))
+            except Exception:
+                log_exception("cleanup_old_cache")
+                return
+            if n:
+                self.q.put(("log", f"🧹 Đã dọn cache cũ của {n} video ({freed / 1048576:.0f} MB; không dùng > {days} ngày). "
+                                   "Dự án Editor và chỉnh sửa tay được giữ nguyên."))
+        threading.Thread(target=work, daemon=True).start()
 
     def _startup_checks(self):
         try: check_ffmpeg()
@@ -1371,6 +1393,7 @@ class VideoReupApp(ctk.CTk):
                     data = f.read()
                 break
             except Exception:
+                swallow("L1373")
                 continue
         if data is None:
             messagebox.showerror("Lỗi", "Không đọc được file SRT.")
@@ -1465,7 +1488,7 @@ class VideoReupApp(ctk.CTk):
         for k, val in d.items():
             if k in self.vars and k not in ("api_key", "remember_key"):
                 try: self.vars[k].set(val)
-                except Exception: pass
+                except Exception: swallow("L1468")
         if isinstance(d.get("zones"), list) and len(d["zones"]) == 2:
             self.zones = d["zones"]
         self.txt_gloss.delete("0.0", "end")
@@ -1485,7 +1508,7 @@ class VideoReupApp(ctk.CTk):
             try:
                 save_json(self.work / "project.json", self._project_data())
                 self._dirty = False
-            except Exception: pass
+            except Exception: swallow("L1488")
 
     def _autosave_tick(self):
         if self._dirty and not self.busy: self._autosave()
@@ -1571,7 +1594,7 @@ class VideoReupApp(ctk.CTk):
         try:
             if self.vars["remember_key"].get(): store_api_key(key)
             else: forget_api_key()
-        except Exception: pass
+        except Exception: swallow("L1574")
 
     def cancel_task(self):
         self.cancel.set()
@@ -1589,7 +1612,9 @@ class VideoReupApp(ctk.CTk):
             except Cancelled: self.rep.status("⛔ Đã hủy tác vụ.", "#ffcc00")
             except Exception as e:
                 msg = str(e)
+                log_exception(f"tác vụ {title}")
                 self.rep.log(traceback.format_exc())
+                self.rep.log(f"📄 Nhật ký chi tiết: {LOG_FILE}")
                 hint = "  (Gợi ý: chạy pip install -U av faster-whisper)" if "metadata_errors" in msg else ""
                 self.rep.status(f"❌ Lỗi {title}: {msg.splitlines()[0] if msg else type(e).__name__}{hint}", "red")
             finally:
@@ -1690,7 +1715,7 @@ class VideoReupApp(ctk.CTk):
                 if IS_WIN: subprocess.Popen(["explorer", "/select,", str(out)])
                 elif sys.platform == "darwin": subprocess.Popen(["open", "-R", str(out)])
                 else: subprocess.Popen(["xdg-open", str(Path(out).parent)])
-            except Exception: pass
+            except Exception: swallow("L1693")
         self._btn(row, "📂 Mở thư mục", "primary", width=140, command=open_folder).pack(side="left", padx=6)
         self._btn(row, "Đóng", "neutral", width=100, command=win.destroy).pack(side="left", padx=6)
         win.after(200, win.lift)
@@ -1734,10 +1759,11 @@ class VideoReupApp(ctk.CTk):
         self._autosave()
         try:
             if self.cap is not None: self.cap.release()
-        except Exception: pass
+        except Exception: swallow("L1737")
         self.destroy()
 
 def main():
+    install_excepthooks()
     app = VideoReupApp()
     app.mainloop()
 

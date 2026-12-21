@@ -30,6 +30,10 @@ SR = E.TTS_SR
 MIN_SRC = 0.05          # độ dài nguồn tối thiểu của 1 clip (giây)
 BIN = 0.005             # độ phân giải waveform của giọng (giây / cột)
 ORIG_PPS = 100          # số cột waveform / giây của âm thanh gốc
+LANES = 2               # số làn giọng đọc (câu chồng nhau có thể đặt sang làn 2)
+FAST_LIMIT = 1.25       # tốc độ clip vượt mức này bị coi là 'đọc quá nhanh'
+SUB_MAX_CPS = 22.0      # số ký tự/giây tối đa để kịp đọc phụ đề
+GAP = 0.05              # khoảng hở tối thiểu khi dàn lại các câu
 RENDER_KEYS = ("zones", "blur_power", "flip", "zoom", "speed", "encoder", "quality", "strip_meta", "cleanup",
                "sub_burn", "sub_font", "sub_size", "sub_color", "sub_outline", "sub_box", "sub_pos",
                "out_dir", "out_name", "bgm_vol", "tts_vol", "duck", "audio_mode", "demucs_model", "max_speed")
@@ -62,6 +66,7 @@ class VClip:
     pad_before: float = 0.0      # khoảng lặng trước câu
     pad_after: float = 0.0       # khoảng lặng sau câu
     muted: bool = False
+    track: int = 0               # làn giọng (0 = làn 1)
     dirty: bool = False          # đã sửa chữ/giọng -> cần tạo lại
     gen_text: str = ""
     sub_id: str = ""
@@ -176,6 +181,7 @@ class Project:
         self.history = History(self._snap())
         self.dirty = False
         self.rev = 0
+        self.glossary = []           # [[từ cũ, từ mới], ...] thuật ngữ cố định, lưu trong dự án
         self.listeners = []
         self._raw, self._proc, self._peaks = {}, {}, {}
         self.orig_peaks = None
@@ -415,7 +421,7 @@ class Project:
             if r.returncode == 0 and r.stdout:
                 return np.frombuffer(r.stdout, dtype=np.float32).copy()
         except Exception:
-            pass
+            E.swallow("L417")
         n = max(1, int(arr.size / tempo))     # dự phòng: đổi tốc độ kiểu lấy mẫu lại (đổi cả cao độ)
         return np.interp(np.linspace(0, arr.size - 1, n), np.arange(arr.size), arr).astype(np.float32)
 
@@ -548,11 +554,13 @@ class Project:
         return out
 
     # ---------------------------------------------------------- thao tác: giọng
-    def move_to(self, mapping, label="Di chuyển giọng"):
+    def move_to(self, mapping, label="Di chuyển giọng", tracks=None):
         for cid, st in mapping.items():
             c = self.clip(cid)
             if c:
                 c.start = max(0.0, st)
+                if tracks and cid in tracks:
+                    c.track = int(clamp(tracks[cid], 0, LANES - 1))
         self.commit(label)
 
     def shift(self, ids, delta, label="Dịch giọng", key=None):
@@ -622,6 +630,8 @@ class Project:
                 setattr(c, k, v)
             if "speed" in kw:
                 c.speed = float(clamp(c.speed, 0.5, 2.0))
+            if "track" in kw:
+                c.track = int(clamp(c.track, 0, LANES - 1))
         self.commit(label, key)
 
     def set_trim(self, cid, s_in=None, s_out=None, label="Cắt phần thừa", key=None):
@@ -846,6 +856,137 @@ class Project:
         self.subs = [s for s in self.subs if s.id not in ids]
         self.commit("Xoá phụ đề")
 
+    # ---------------------------------------------------------- gợi ý sửa nhanh
+    def analyze(self):
+        """Danh sách vấn đề: dict(kind, id, sev(1=lưu ý,2=nên sửa), msg, fix(có tự sửa được không), t(thời điểm))."""
+        out, nums = [], self.number_map()
+        lanes = {}
+        for c in self.clips_sorted():
+            lanes.setdefault(c.track, []).append(c)
+        for cs in lanes.values():
+            for a, b in zip(cs, cs[1:]):
+                ov = a.a_end - b.a_start
+                if ov > 0.02:
+                    out.append(dict(kind="overlap", id=b.id, sev=2, fix=True, t=b.start,
+                                    msg=f"Câu {nums[b.id]} chồng lên câu {nums[a.id]} {ov:.2f}s"))
+        for c in self.clips:
+            if c.src and c.speed > FAST_LIMIT + 0.01:
+                out.append(dict(kind="fast", id=c.id, sev=2, fix=True, t=c.start,
+                                msg=f"Câu {nums[c.id]} đọc quá nhanh ({c.speed:.2f}x)"))
+            if c.dirty:
+                out.append(dict(kind="dirty", id=c.id, sev=2, fix=False, t=c.start,
+                                msg=f"Câu {nums[c.id]} đã sửa chữ, cần tạo lại giọng"))
+            if c.src and c.end > self.duration + 0.3:
+                out.append(dict(kind="late", id=c.id, sev=1, fix=False, t=c.start,
+                                msg=f"Câu {nums[c.id]} kéo dài quá hết video {c.end - self.duration:.1f}s"))
+        subs = self.subs_sorted()
+        for i, s in enumerate(subs):
+            c = self.clip(s.vid) if s.vid else None
+            if c and (abs(s.start - c.a_start) > 0.35 or abs(s.end - c.a_end) > 0.6):
+                out.append(dict(kind="desync", id=s.id, sev=1, fix=True, t=s.start,
+                                msg=f"Phụ đề \"{s.text[:28]}\" lệch giọng {s.start - c.a_start:+.2f}s"))
+            dur = max(0.05, s.end - s.start)
+            if len(s.text) / dur > SUB_MAX_CPS:
+                nxt = subs[i + 1].start if i + 1 < len(subs) else self.duration
+                out.append(dict(kind="subshort", id=s.id, sev=1, fix=nxt - s.start >= len(s.text) / 17.0 - 0.01, t=s.start,
+                                msg=f"Phụ đề \"{s.text[:28]}\" hiện quá ngắn ({len(s.text) / dur:.0f} ký tự/giây)"))
+        return sorted(out, key=lambda x: (x["t"], -x["sev"]))
+
+    def _lane_free(self, lane, t0, t1, skip):
+        return not any(o.id != skip and o.track == lane and o.a_start < t1 - 0.02 and o.a_end > t0 + 0.02
+                       for o in self.clips)
+
+    def _resolve_track(self, lane):
+        """Dàn lại một làn theo thứ tự thời gian: mỗi câu không bắt đầu trước khi câu trước kết thúc (+GAP)."""
+        shifted, prev_end = 0.0, None
+        for c in sorted([c for c in self.clips if c.track == lane], key=lambda c: c.start):
+            if prev_end is not None and c.a_start < prev_end + GAP:
+                d = prev_end + GAP - c.a_start
+                c.start += d
+                shifted = max(shifted, d)
+            prev_end = c.a_end
+        return shifted
+
+    def _apply_fix(self, it):
+        kind, c = it["kind"], None
+        if kind in ("overlap", "fast"):
+            c = self.clip(it["id"])
+            if c is None:
+                return False
+            if kind == "fast":
+                c.speed = FAST_LIMIT                   # kéo dài clip về tốc độ chấp nhận được; chồng nếu có sẽ xử lý bên dưới
+                return True
+            for lane in range(LANES):                  # ưu tiên đưa sang làn còn trống: không làm trôi các câu sau
+                if lane != c.track and self._lane_free(lane, c.a_start, c.a_end, c.id):
+                    c.track = lane
+                    return True
+            self._resolve_track(c.track)               # không còn làn trống: đẩy các câu sau ra xa vừa đủ
+            return True
+        if kind == "desync":
+            return self.sync_sub(it["id"])
+        if kind == "subshort":
+            s = self.sub(it["id"])
+            if s is None:
+                return False
+            subs = self.subs_sorted()
+            i = next((k for k, x in enumerate(subs) if x.id == s.id), 0)
+            nxt = subs[i + 1].start if i + 1 < len(subs) else self.duration
+            s.end = max(s.end, min(s.start + len(s.text) / 17.0, nxt - 0.02))
+            return True
+        return False
+
+    def fix_issues(self, issues, label="Sửa nhanh"):
+        """Áp dụng các sửa tự động cho danh sách vấn đề (một bước hoàn tác). Trả về số mục đã sửa."""
+        n = sum(1 for it in issues if it.get("fix") and self._apply_fix(it))
+        if n:
+            for lane in range(LANES):                  # sau khi đổi tốc độ/làn có thể phát sinh chồng mới
+                self._resolve_track(lane)
+            self.commit(f"{label} ({n} mục)")
+        return n
+
+    # ---------------------------------------------------------- tìm & thay thế / thuật ngữ cố định
+    @staticmethod
+    def _rx(find, case, whole):
+        pat = re.escape(find)
+        if whole:
+            pat = r"(?<!\w)" + pat + r"(?!\w)"
+        return re.compile(pat, 0 if case else re.IGNORECASE)
+
+    def count_matches(self, find, scope="both", case=False, whole=False):
+        if not find:
+            return 0
+        rx, n = self._rx(find, case, whole), 0
+        if scope in ("sub", "both"):
+            n += sum(len(rx.findall(s.text)) for s in self.subs)
+        if scope in ("voice", "both"):
+            n += sum(len(rx.findall(c.text[len(tag_prefix(c.text)):])) for c in self.clips)
+        return n
+
+    def replace_text(self, rules, scope="both", case=False, whole=False, label=None):
+        """rules: [(tìm, thay)]. scope: 'sub' | 'voice' | 'both'. Câu giọng đổi chữ được đánh dấu cần tạo lại.
+        Một bước hoàn tác cho toàn bộ. Trả về {'sub': số lần thay, 'voice': số lần thay}."""
+        cnt = {"sub": 0, "voice": 0}
+        for find, repl in rules:
+            if not find:
+                continue
+            rx = self._rx(find, case, whole)
+            fn = lambda m, r=repl: r
+            if scope in ("sub", "both"):
+                for s in self.subs:
+                    new, k = rx.subn(fn, s.text)
+                    if k:
+                        s.text, cnt["sub"] = new, cnt["sub"] + k
+            if scope in ("voice", "both"):
+                for c in self.clips:
+                    pre = tag_prefix(c.text)
+                    new, k = rx.subn(fn, c.text[len(pre):])
+                    if k:
+                        c.text, c.dirty, cnt["voice"] = pre + new, True, cnt["voice"] + k
+        if cnt["sub"] or cnt["voice"]:
+            what = label or (f"Thay '{rules[0][0]}' → '{rules[0][1]}'" if len(rules) == 1 else f"Áp dụng {len(rules)} thuật ngữ")
+            self.commit(what)
+        return cnt
+
     # ---------------------------------------------------------- xuất dữ liệu
     def sub_cues(self, t0=0.0, t1=None):
         out = []
@@ -870,16 +1011,20 @@ class Project:
         E.save_json(self.export_path(), {"saved": time.time(), "cues": self.export_cues()})
 
     def overlaps(self):
-        bad, cs = set(), self.clips_sorted()
-        for a, b in zip(cs, cs[1:]):
-            if b.a_start < a.a_end - 0.02:
-                bad.update((a.id, b.id))
+        """Các clip chồng lên clip trước CÙNG LÀN (khác làn thì không tính là chồng)."""
+        bad, lanes = set(), {}
+        for c in self.clips_sorted():
+            lanes.setdefault(c.track, []).append(c)
+        for cs in lanes.values():
+            for a, b in zip(cs, cs[1:]):
+                if b.a_start < a.a_end - 0.02:
+                    bad.update((a.id, b.id))
         return bad
 
     # ---------------------------------------------------------- lưu / mở
     def to_dict(self):
         return dict(version=self.VERSION, cfg=ser_cfg(self.cfg), clips=[asdict(c) for c in self.clips],
-                    subs=[asdict(s) for s in self.subs], saved=time.time())
+                    subs=[asdict(s) for s in self.subs], glossary=self.glossary, saved=time.time())
 
     def save(self, path=None, mark_clean=True):
         E.save_json(path or self.project_path(), self.to_dict())
@@ -892,7 +1037,9 @@ class Project:
         d = E.load_json(path)
         if not d or "clips" not in d:
             raise RuntimeError("File dự án không hợp lệ.")
-        return cls(de_cfg(d["cfg"]), [_from(VClip, x) for x in d["clips"]], [_from(SClip, x) for x in d["subs"]])
+        p = cls(de_cfg(d["cfg"]), [_from(VClip, x) for x in d["clips"]], [_from(SClip, x) for x in d["subs"]])
+        p.glossary = [list(x) for x in d.get("glossary", [])]
+        return p
 
     # ---------------------------------------------------------- render
     def render_out(self, clips, subs, rep, cancel, progress, segment=None, out_path=None):

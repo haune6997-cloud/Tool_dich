@@ -26,9 +26,11 @@ C = dict(bg="#0b0d12", panel="#11141b", card="#181c26", card2="#1f2430", field="
 RULER_H = 26
 V_Y, V_H = 30, 44
 O_Y, O_H = 78, 40
-A_Y, A_H = 122, 62
-S_Y, S_H = 188, 36
-TL_H = 230
+LANE_H = 43                  # chiều cao một làn giọng
+LANES = K.LANES
+A_Y, A_H = 122, LANE_H * LANES
+S_Y, S_H = A_Y + A_H + 4, 36
+TL_H = S_Y + S_H + 8
 EDGE = 7
 OVERVIEW_MAX = 500          # quá số clip này trong MÀN HÌNH -> chuyển sang chế độ tổng quan
 MIN_PPS, MAX_PPS = 0.05, 1200.0
@@ -50,7 +52,7 @@ class _PeakTask(QRunnable):
         try:
             self.proj.peaks(self.src, block=True)
         except Exception:
-            pass
+            E.swallow("L52")
         self.pool.done.emit(self.src)
 
 
@@ -80,7 +82,7 @@ class PeakPool(QObject):
 
 # ============================================================ CÁC ITEM TĨNH
 class TrackLabels(QWidget):
-    ROWS = ((V_Y, V_H, "🎞 Video"), (O_Y, O_H, "🔊 Âm thanh gốc"), (A_Y, A_H, "🗣 Giọng đọc"), (S_Y, S_H, "💬 Phụ đề"))
+    ROWS = ((V_Y, V_H, "🎞 Video"), (O_Y, O_H, "🔊 Âm thanh gốc"), (A_Y, A_H, "🗣 Giọng đọc\n(làn 1 · làn 2)"), (S_Y, S_H, "💬 Phụ đề"))
 
     def __init__(self):
         super().__init__()
@@ -228,7 +230,7 @@ class OverviewItem(QGraphicsItem):
         tl, ex, pps = self.tl, opt.exposedRect, self.tl.pps
         t0, t1 = ex.left() / pps, ex.right() / pps
         sel_v, sel_s = tl.sel_v, tl.sel_s
-        for kind, (st, en, ids, y, h, col) in (("v", (tl._vs, tl._ve, tl._vid, A_Y + 3, A_H - 6, C["voice"])),
+        for kind, (st, en, ids, y, h, col) in (("v", (tl._vs, tl._ve, tl._vid, A_Y + 2, LANE_H - 4, C["voice"])),
                                                ("s", (tl._ss, tl._se, tl._sid, S_Y + 3, S_H - 6, C["sub"]))):
             if st.size == 0:
                 continue
@@ -237,7 +239,8 @@ class OverviewItem(QGraphicsItem):
             c, cs = QColor(col), QColor("#ffffff")
             for i in idx:
                 x = st[i] * pps
-                p.fillRect(QRectF(x, y, max(1.0, (en[i] - st[i]) * pps - 0.5), h), cs if ids[i] in sel else c)
+                yy = y + (int(tl._vt[i]) * LANE_H if kind == "v" else 0)
+                p.fillRect(QRectF(x, yy, max(1.0, (en[i] - st[i]) * pps - 0.5), h), cs if ids[i] in sel else c)
         p.setPen(QColor(C["muted"]))
         p.setFont(QFont("Segoe UI", 8))
         p.drawText(QPointF(max(ex.left(), 0) + 8, A_Y - 6), "Tổng quan — bấm đúp để phóng to và chỉnh từng câu")
@@ -254,9 +257,14 @@ class ClipItem(QGraphicsItem):
         self.setAcceptHoverEvents(True)
         self.setFlag(QGraphicsItem.ItemUsesExtendedStyleOption, True)   # bắt buộc để exposedRect đúng (chỉ vẽ phần nhìn thấy)
         self.setZValue(10)
-        self.y0, self.h = (A_Y + 3, A_H - 6) if kind == "v" else (S_Y + 3, S_H - 6)
+        self.lane = int(getattr(model, "track", 0)) if kind == "v" else 0
+        self.h = (LANE_H - 4) if kind == "v" else (S_H - 6)
         self.t0, self.t1 = (model.start, model.end)
         self._geo()
+
+    @property
+    def y0(self):
+        return (A_Y + 2 + self.lane * LANE_H) if self.kind == "v" else (S_Y + 3)
 
     def _geo(self):
         self.setPos(self.t0 * self.tl.pps, self.y0)
@@ -310,7 +318,7 @@ class ClipItem(QGraphicsItem):
     def _wave(self, p, r, ex):
         m, pps, tl = self.m, self.tl.pps, self.tl
         pk = tl.proj.peaks(m.src, block=False)
-        mid = 17 + (r.height() - 17) / 2
+        mid = 14 + (r.height() - 14) / 2
         if pk is None:                                  # chưa có: nạp nền, tạm vẽ đường giữa
             tl.peaks.request(tl.proj, m.src)
             p.setPen(QPen(QColor(C["wave"]).darker(180), 1))
@@ -325,7 +333,7 @@ class ClipItem(QGraphicsItem):
         ok = (tt >= 0) & (si < m.src_out / K.BIN)
         idx = np.clip(si.astype(np.int64), 0, pk.size - 1)
         vals = np.maximum.reduceat(np.append(pk, 0.0), idx)[:-1]
-        half = (r.height() - 17) / 2 - 3
+        half = (r.height() - 14) / 2 - 3
         mx = max(0.2, float(pk.max()))
         p.setPen(QPen(QColor(C["wave"]) if not m.muted else QColor("#8d96ab"), 1))
         for x, v, k in zip(cols[:-1], vals, ok[:-1]):
@@ -351,7 +359,8 @@ class ClipItem(QGraphicsItem):
         items = [i for i in self.tl.selected_items() if i.kind == self.kind] if mode == "move" else [self]
         if self not in items:
             items = [self]
-        self.drag = dict(mode=mode, sx=e.scenePos().x(), origs={i: (i.t0, i.t1) for i in items})
+        self.drag = dict(mode=mode, sx=e.scenePos().x(), sy=e.scenePos().y(), origs={i: (i.t0, i.t1) for i in items},
+                         lanes={i: i.lane for i in items})
         self.tl.begin_drag(items)
         self.moved = False
         e.accept()
@@ -362,14 +371,19 @@ class ClipItem(QGraphicsItem):
             return
         tl, mode = self.tl, d["mode"]
         dt = (e.scenePos().x() - d["sx"]) / tl.pps
-        if abs(dt) * tl.pps < 2 and not self.moved:
-            return
+        if abs(dt) * tl.pps < 2 and abs(e.scenePos().y() - d["sy"]) < 3 and not self.moved:
+            return                                       # chưa kéo đủ xa (cả ngang lẫn dọc): coi là bấm
         self.moved = True
         a, b = d["origs"][self]
         if mode == "move":
             ns = tl.snap(a + dt, (0.0, b - a))
             dt = max(ns - a, -min(o[0] for o in d["origs"].values()))
+            dl = 0
+            if self.kind == "v":                         # kéo lên/xuống để đổi làn giọng
+                dl = int(round((e.scenePos().y() - d["sy"]) / LANE_H))
             for it, (x, y) in d["origs"].items():
+                if self.kind == "v":
+                    it.lane = int(max(0, min(LANES - 1, d["lanes"][it] + dl)))
                 it.set_times(x + dt, y + dt)
         elif mode.endswith("l"):
             self.set_times(max(0.0, min(tl.snap(a + dt, (0.0,)), b - 0.05)), b)
@@ -403,7 +417,7 @@ class TimelineView(QGraphicsView):
         self._block, self._snap_pts, self._width = False, None, 1000.0
         self._lo, self._hi, self.in_overview = 0.0, -1.0, False
         self._nums, self._bad = {}, set()
-        self._vs = self._ve = self._ss = self._se = np.zeros(0)
+        self._vs = self._ve = self._ss = self._se = self._vt = np.zeros(0)
         self._vid, self._sid = [], []
         self.setScene(QGraphicsScene(self))
         self.setBackgroundBrush(QBrush(QColor(C["panel"])))
@@ -421,6 +435,15 @@ class TimelineView(QGraphicsView):
         self.overview.setVisible(False)
         self.scene().selectionChanged.connect(self._sel_changed)
         self.horizontalScrollBar().valueChanged.connect(lambda _v: self._load_window())
+
+    def drawBackground(self, painter, rect):
+        super().drawBackground(painter, rect)
+        for lane in range(LANES):                        # dải nền xen kẽ cho từng làn giọng + phụ đề
+            painter.fillRect(QRectF(rect.left(), A_Y + lane * LANE_H, rect.width(), LANE_H),
+                             QColor("#141824" if lane % 2 == 0 else "#10131c"))
+        painter.fillRect(QRectF(rect.left(), S_Y, rect.width(), S_H), QColor("#141824"))
+        painter.setPen(QPen(QColor(C["border"]), 1, Qt.DashLine))
+        painter.drawLine(QLineF(rect.left(), A_Y + LANE_H, rect.right(), A_Y + LANE_H))
 
     # ---------- dữ liệu / bố cục
     def set_project(self, proj):
@@ -443,6 +466,7 @@ class TimelineView(QGraphicsView):
         ss = sorted(p.subs, key=lambda s: s.start)
         self._vs = np.array([c.start for c in cs], dtype=float)
         self._ve = np.array([c.end for c in cs], dtype=float)
+        self._vt = np.array([c.track for c in cs], dtype=int)
         self._vid = [c.id for c in cs]
         self._vobj = {c.id: c for c in cs}
         self._ss = np.array([s.start for s in ss], dtype=float)
@@ -542,7 +566,7 @@ class TimelineView(QGraphicsView):
 
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton and not (e.modifiers() & Qt.ControlModifier):
-            it = self.itemAt(e.pos())
+            it = self.itemAt(e.position().toPoint())
             if it is None or (isinstance(it, ClipItem) and not it.isSelected()):
                 self.drop_offscreen_selection()
         super().mousePressEvent(e)
@@ -641,8 +665,10 @@ class TimelineView(QGraphicsView):
                 starts = {cid: proj.clip(cid).start for cid in ids if proj.clip(cid)}
                 dt = max(dt, -min(starts.values()))
                 n = proj.number_map().get(prim.m.id, 0)
+                dl = prim.lane - d["lanes"][prim]
+                tracks = {cid: proj.clip(cid).track + dl for cid in starts} if dl else None
                 proj.move_to({cid: st + dt for cid, st in starts.items()},
-                             f"Kéo câu {n}" if len(starts) == 1 else f"Kéo {len(starts)} câu")
+                             f"Kéo câu {n}" if len(starts) == 1 else f"Kéo {len(starts)} câu", tracks)
             else:
                 edits = {i.m.id: (mode, i.t0, i.t1) for i in its}
                 proj.apply_edges(edits, "Kéo giãn tốc độ clip" if mode[0] == "s" else "Cắt/kéo cạnh clip giọng")
@@ -659,7 +685,7 @@ class TimelineView(QGraphicsView):
 
     # ---------- menu chuột phải
     def contextMenuEvent(self, e):
-        it = self.itemAt(e.pos())
+        it = self.itemAt(e.position().toPoint())
         if isinstance(it, ClipItem) and not it.isSelected():
             self.scene().clearSelection()
             it.setSelected(True)

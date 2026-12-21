@@ -22,11 +22,11 @@ try:
     from PySide6.QtCore import (Qt, QTimer, QUrl, Signal, QObject, QThread, QAbstractTableModel, QModelIndex,
                                 QItemSelection, QItemSelectionModel)
     from PySide6.QtGui import QAction, QColor, QKeySequence, QPixmap, QImage, QShortcut, QDesktopServices
-    from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel,
+    from PySide6.QtWidgets import (QListWidgetItem, QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QLabel,
                                    QDoubleSpinBox, QPlainTextEdit, QPushButton, QComboBox, QSlider, QCheckBox,
                                    QDockWidget, QListWidget, QFileDialog, QMessageBox, QProgressBar, QFormLayout,
                                    QInputDialog, QGroupBox, QScrollArea, QMenu, QTableView, QHeaderView, QLineEdit,
-                                   QAbstractItemView, QToolButton)
+                                   QAbstractItemView, QToolButton, QTabWidget, QDialog)
 except ImportError as _e:
     sys.stderr.write("Thiếu PySide6. Cài bằng lệnh:  pip install PySide6\n(%s)\n" % _e)
     raise SystemExit(2)
@@ -68,6 +68,12 @@ QProgressBar::chunk {{ background: {C['accent']}; border-radius: 4px; }}
 QSlider::groove:horizontal {{ background: #2a3042; height: 4px; border-radius: 2px; }}
 QSlider::handle:horizontal {{ background: {C['accent']}; width: 12px; margin: -5px 0; border-radius: 6px; }}
 QSplitter::handle {{ background: {C['bg']}; }}
+QTabWidget::pane {{ border: 0; }}
+QTabBar::tab {{ background: {C['card2']}; color: {C['muted']}; padding: 6px 12px; margin-right: 3px; border-radius: 6px; min-width: 90px; }}
+QTabBar::tab:selected {{ background: {C['accent']}; color: white; font-weight: bold; }}
+QTabBar::tab:hover:!selected {{ background: #394159; }}
+QListWidget::item {{ padding: 4px 6px; border-bottom: 1px solid {C['border']}; }}
+QListWidget::item:selected {{ background: {C['accent']}; }}
 QScrollArea, QScrollArea > QWidget > QWidget, #inner {{ background: transparent; }}
 QStatusBar {{ background: {C['card']}; }}
 QToolTip {{ background: {C['card2']}; color: {C['text']}; border: 1px solid {C['border']}; }}
@@ -82,9 +88,11 @@ class QtRep(QObject):
     sig_prog = Signal(float, str)
 
     def log(self, msg):
+        E.file_log(msg)
         self.sig_log.emit(str(msg))
 
     def status(self, msg, color="#00ff88"):
+        E.file_log(msg)
         self.sig_status.emit(str(msg))
         self.sig_log.emit(str(msg))
 
@@ -106,6 +114,7 @@ class Job(QThread):
         except E.Cancelled:
             self.failed.emit("__cancel__")
         except Exception as ex:
+            E.log_exception("tác vụ nền của Editor")
             self.failed.emit(f"{ex}\n{traceback.format_exc()}")
 
 
@@ -136,7 +145,85 @@ class ThumbJob(QThread):
                 self.thumb.emit(t, QImage(fr.data, w, h, 3 * w, QImage.Format_RGB888).copy())
             cap.release()
         except Exception:
-            pass
+            E.swallow("L138")
+
+
+# ============================================================ TÌM & THAY THẾ / THUẬT NGỮ CỐ ĐỊNH
+class ReplaceDialog(QDialog):
+    def __init__(self, win):
+        super().__init__(win)
+        self.win = win
+        self.setWindowTitle("Tìm & thay thế / Thuật ngữ cố định")
+        self.resize(560, 520)
+        v = QVBoxLayout(self)
+        f = QFormLayout()
+        self.ed_find, self.ed_repl = QLineEdit(), QLineEdit()
+        self.cb_scope = QComboBox()
+        for label, key in (("Phụ đề", "sub"), ("Giọng đọc (sẽ cần tạo lại giọng)", "voice"), ("Cả hai", "both")):
+            self.cb_scope.addItem(label, key)
+        f.addRow("Tìm", self.ed_find)
+        f.addRow("Thay bằng", self.ed_repl)
+        f.addRow("Áp dụng cho", self.cb_scope)
+        v.addLayout(f)
+        row = QHBoxLayout()
+        self.chk_case, self.chk_word = QCheckBox("Phân biệt hoa/thường"), QCheckBox("Chỉ khớp nguyên từ")
+        row.addWidget(self.chk_case)
+        row.addWidget(self.chk_word)
+        v.addLayout(row)
+        self.lbl_count = QLabel("")
+        v.addWidget(self.lbl_count)
+        b = QPushButton("Thay thế tất cả")
+        b.setObjectName("primary")
+        b.clicked.connect(self.do_replace)
+        v.addWidget(b)
+        g = QGroupBox("Thuật ngữ cố định — mỗi dòng:  từ cũ => từ mới   (lưu cùng dự án)")
+        gv = QVBoxLayout(g)
+        self.ed_gloss = QPlainTextEdit()
+        self.ed_gloss.setPlainText("\n".join(f"{a} => {b}" for a, b in win.proj.glossary))
+        gv.addWidget(self.ed_gloss)
+        b2 = QPushButton("Áp dụng toàn bộ thuật ngữ")
+        b2.clicked.connect(self.do_glossary)
+        gv.addWidget(b2)
+        v.addWidget(g, 1)
+        self.lbl_res = QLabel("")
+        v.addWidget(self.lbl_res)
+        for w_ in (self.ed_find, self.chk_case, self.chk_word):
+            (w_.textChanged if hasattr(w_, "textChanged") else w_.toggled).connect(self.update_count)
+        self.cb_scope.currentIndexChanged.connect(self.update_count)
+
+    def _opts(self):
+        return self.cb_scope.currentData(), self.chk_case.isChecked(), self.chk_word.isChecked()
+
+    def update_count(self, *_):
+        scope, case, whole = self._opts()
+        n = self.win.proj.count_matches(self.ed_find.text(), scope, case, whole) if self.ed_find.text() else 0
+        self.lbl_count.setText(f"Khớp: {n} chỗ" if self.ed_find.text() else "")
+
+    def do_replace(self):
+        scope, case, whole = self._opts()
+        r = self.win.proj.replace_text([(self.ed_find.text(), self.ed_repl.text())], scope, case, whole)
+        self.lbl_res.setText(f"Đã thay {r['sub']} chỗ ở phụ đề, {r['voice']} chỗ ở giọng đọc.")
+        self.update_count()
+
+    def parse_glossary(self):
+        rules = []
+        for line in self.ed_gloss.toPlainText().splitlines():
+            for sep in ("=>", "->"):
+                if sep in line:
+                    a, b = line.split(sep, 1)
+                    if a.strip():
+                        rules.append([a.strip(), b.strip()])
+                    break
+        return rules
+
+    def do_glossary(self):
+        rules = self.parse_glossary()
+        proj = self.win.proj
+        proj.glossary = rules
+        proj.dirty = True
+        scope, case, whole = self._opts()
+        r = proj.replace_text([tuple(x) for x in rules], scope, case, whole, label=f"Áp dụng {len(rules)} thuật ngữ")
+        self.lbl_res.setText(f"Đã lưu {len(rules)} thuật ngữ; thay {r['sub']} chỗ ở phụ đề, {r['voice']} chỗ ở giọng đọc.")
 
 
 # ============================================================ MODEL BẢNG DANH SÁCH (ảo hóa)
@@ -308,6 +395,36 @@ class EditorWindow(QMainWindow):
         self.table.selectionModel().selectionChanged.connect(self._table_sel)
         v.addWidget(self.table, 1)
         self._list_block = False
+        self.left_tabs = QTabWidget()
+        self.left_tabs.addTab(w, "📋 Danh sách câu")
+        self.left_tabs.addTab(self._build_issues(), "🩺 Gợi ý sửa")
+        return self.left_tabs
+
+    def _build_issues(self):
+        w = self._panel()
+        v = QVBoxLayout(w)
+        v.setContentsMargins(8, 8, 8, 8)
+        self.lbl_issue = QLabel("Chưa có dữ liệu")
+        self.lbl_issue.setWordWrap(True)
+        v.addWidget(self.lbl_issue)
+        self.issue_list = QListWidget()
+        self.issue_list.setSelectionMode(QAbstractItemView.ExtendedSelection)
+        self.issue_list.setWordWrap(True)
+        self.issue_list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.issue_list.itemClicked.connect(self._issue_clicked)
+        v.addWidget(self.issue_list, 1)
+        for text, fn, name in (("🔧 Sửa mục đã chọn", self.fix_selected_issues, ""), ("✨ Sửa tất cả tự động được", self.fix_all_issues, "primary"),
+                               ("🔁 Tạo lại giọng các câu đã sửa chữ", self.regen_dirty, "")):
+            b = QPushButton(text)
+            if name:
+                b.setObjectName(name)
+            b.clicked.connect(fn)
+            v.addWidget(b)
+        hint = QLabel("Sửa chồng: ưu tiên đưa sang làn 2 (không làm trôi các câu sau); hết chỗ thì đẩy các câu sau ra xa vừa đủ.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet(f"color:{C['muted']}")
+        v.addWidget(hint)
+        self._issues = []
         return w
 
     def _build_preview(self):
@@ -400,6 +517,10 @@ class EditorWindow(QMainWindow):
                         ("Lặng trước câu", self.sp_pb), ("Lặng sau câu", self.sp_pa),
                         ("Cắt đầu nguồn tại", self.sp_in), ("Cắt cuối nguồn tại", self.sp_out)):
             f.addRow(lab, sp)
+        self.cb_track = QComboBox()
+        self.cb_track.addItems([f"Làn {i + 1}" for i in range(K.LANES)])
+        self.cb_track.setToolTip("Câu chồng nhau đặt ở hai làn khác nhau sẽ cùng phát (hai người nói cùng lúc)")
+        f.addRow("Làn giọng", self.cb_track)
         self.chk_mute = QCheckBox("Tắt tiếng clip này")
         f.addRow(self.chk_mute)
         hb2 = QHBoxLayout()
@@ -435,6 +556,7 @@ class EditorWindow(QMainWindow):
         self.txt_voice.textChanged.connect(self._ed_voice_text)
         self.txt_sub.textChanged.connect(self._ed_sub_text)
         self.cb_voice.activated.connect(self._ed_voice)
+        self.cb_track.activated.connect(self._ed_track)
         self.sp_start.valueChanged.connect(lambda v_: self._ed_move(v_))
         self.sp_dur.valueChanged.connect(self._ed_dur)
         for sp, name, conv in ((self.sp_speed, "speed", 1.0), (self.sp_vol, "volume", 0.01), (self.sp_fi, "fade_in", 1.0),
@@ -532,6 +654,7 @@ class EditorWindow(QMainWindow):
         add(m, "Xoá & kéo liền", lambda: self.delete_selected(True), "Shift+Delete", "rdel")
         add(m, "Cắt lặng đầu/cuối", self.act_trim_fn, None, "trim")
         add(m, "Chọn tất cả", self.select_all, "Ctrl+A")
+        add(m, "Tìm && thay thế / thuật ngữ cố định…", self.open_replace, "Ctrl+H")
         m = mb.addMenu("&Giọng && phụ đề")
         add(m, "Tạo lại giọng câu đã chọn", self.regen_selected, None, "regen")
         add(m, "Tạo lại tất cả câu đã sửa chữ", self.regen_dirty)
@@ -653,6 +776,7 @@ class EditorWindow(QMainWindow):
                 if cues:
                     return cues
             except Exception:
+                E.swallow("L655")
                 continue
         raise RuntimeError("Không đọc được file SRT.")
 
@@ -712,10 +836,54 @@ class EditorWindow(QMainWindow):
         self.refresh_all(skip_inspector=self._from_inspector)
         self.schedule_mix()
 
+    def refresh_issues(self):
+        issues = self.proj.analyze()
+        self._issues = issues
+        self.issue_list.clear()
+        for it in issues:
+            li = QListWidgetItem(("⚠ " if it["sev"] >= 2 else "ℹ ") + it["msg"] + ("" if it["fix"] else "  (sửa tay)"))
+            li.setData(Qt.UserRole, it)
+            if it["sev"] >= 2:
+                li.setForeground(QColor(C["warn"]))
+            self.issue_list.addItem(li)
+        auto = sum(1 for i in issues if i["fix"])
+        self.left_tabs.setTabText(1, f"🩺 Gợi ý sửa ({len(issues)})" if issues else "🩺 Gợi ý sửa")
+        self.lbl_issue.setText(f"{len(issues)} vấn đề, {auto} mục có thể tự sửa." if issues else "✓ Không phát hiện vấn đề nào.")
+
+    def _issue_clicked(self, li):
+        it = li.data(Qt.UserRole)
+        if not it:
+            return
+        if it["kind"] in ("desync", "subshort"):
+            self.timeline.select(set(), {it["id"]})
+        else:
+            self.timeline.select({it["id"]}, set())
+        self.timeline.center_on(it["t"])
+        self.seek(it["t"])
+
+    def fix_selected_issues(self):
+        its = [li.data(Qt.UserRole) for li in self.issue_list.selectedItems()]
+        if not its:
+            return
+        if any(i["kind"] == "dirty" for i in its):
+            self.regen_dirty()
+        n = self.proj.fix_issues([i for i in its if i["fix"]])
+        self.lbl_status.setText(f"🔧 Đã sửa {n} mục." if n else "Mục đã chọn cần sửa tay hoặc tạo lại giọng.")
+
+    def fix_all_issues(self):
+        n = self.proj.fix_issues([i for i in self.proj.analyze() if i["fix"]])
+        left = sum(1 for i in self.proj.analyze() if i["kind"] == "dirty")
+        self.lbl_status.setText(f"✨ Đã sửa tự động {n} mục." + (f" Còn {left} câu cần tạo lại giọng." if left else ""))
+
+    def open_replace(self):
+        if self.proj:
+            ReplaceDialog(self).exec()
+
     def refresh_all(self, skip_inspector=False):
         if not self.proj:
             return
         self.timeline.refresh()
+        self.refresh_issues()
         self.preview.set_subs(self.proj.subs)
         self.preview.update_time(self.transport.t)
         self.fill_list()
@@ -832,7 +1000,7 @@ class EditorWindow(QMainWindow):
         self._from_inspector = True
         try:
             for wdg in (self.txt_voice, self.txt_sub, self.cb_voice, self.sp_start, self.sp_dur, self.sp_speed, self.sp_vol,
-                        self.sp_fi, self.sp_fo, self.sp_pb, self.sp_pa, self.sp_in, self.sp_out, self.chk_mute,
+                        self.sp_fi, self.sp_fo, self.sp_pb, self.sp_pa, self.sp_in, self.sp_out, self.chk_mute, self.cb_track,
                         self.sp_s0, self.sp_s1, self.sp_soff):
                 wdg.blockSignals(True)
             self.g_voice.setEnabled(bool(cs))
@@ -852,6 +1020,7 @@ class EditorWindow(QMainWindow):
                                 (self.sp_pa, c.pad_after), (self.sp_in, c.src_in), (self.sp_out, c.src_out)):
                     sp.setValue(val)
                 self.chk_mute.setChecked(c.muted)
+                self.cb_track.setCurrentIndex(int(c.track))
                 self.lbl_dirty.setText("✎ Đã sửa chữ/giọng — cần tạo lại" if c.dirty else ("✓ Giọng khớp với chữ" if c.src else "⚠ Chưa có file giọng"))
                 self.lbl_dirty.setStyleSheet(f"color:{C['warn'] if c.dirty or not c.src else C['ok']}")
             if len(ss) == 1:
@@ -865,7 +1034,7 @@ class EditorWindow(QMainWindow):
                 self.sp_soff.setValue((s.start - v.a_start) if v else 0.0)
         finally:
             for wdg in (self.txt_voice, self.txt_sub, self.cb_voice, self.sp_start, self.sp_dur, self.sp_speed, self.sp_vol,
-                        self.sp_fi, self.sp_fo, self.sp_pb, self.sp_pa, self.sp_in, self.sp_out, self.chk_mute,
+                        self.sp_fi, self.sp_fo, self.sp_pb, self.sp_pa, self.sp_in, self.sp_out, self.chk_mute, self.cb_track,
                         self.sp_s0, self.sp_s1, self.sp_soff):
                 wdg.blockSignals(False)
             self._from_inspector = False
@@ -914,6 +1083,10 @@ class EditorWindow(QMainWindow):
     def _ed_voice(self, _i):
         if self._guard():
             self.proj.set_clip_voice(self._ids(), self.cb_voice.currentData() or "")
+
+    def _ed_track(self, i):
+        if self._guard() and self._ids():
+            self.proj.set_fields(self._ids(), "Đổi làn giọng", track=int(i))
 
     def _ed_field(self, name, val):
         if self._guard() and self._ids():
@@ -1176,7 +1349,7 @@ class EditorWindow(QMainWindow):
             return
         self._on_log(msg)
         self.lbl_status.setText("❌ " + msg.splitlines()[0])
-        QMessageBox.critical(self, "Tác vụ thất bại", msg.splitlines()[0] + "\n\n(Xem chi tiết: Xem → Nhật ký)")
+        QMessageBox.critical(self, "Tác vụ thất bại", msg.splitlines()[0] + f"\n\nChi tiết đã ghi vào:\n{E.LOG_FILE}")
 
     def cancel_job(self):
         self.cancel.set()
@@ -1228,7 +1401,7 @@ class EditorWindow(QMainWindow):
         try:
             self.proj.autosave_path().unlink()
         except OSError:
-            pass
+            E.swallow("L1230")
         self.refresh_all(skip_inspector=True)
         self.lbl_status.setText(f"💾 Đã lưu dự án: {self.proj.project_path()}")
 
@@ -1306,7 +1479,7 @@ class EditorWindow(QMainWindow):
             try:
                 f.unlink()
             except OSError:
-                pass
+                E.swallow("L1308")
         out = self.proj.work_dir() / f"preview_seg_{int(time.time())}.mp4"
         clips, subs, proj = *self._snapshot_for_render(), self.proj
 
@@ -1359,7 +1532,7 @@ class EditorWindow(QMainWindow):
             try:
                 self.proj.write_export()
             except Exception:
-                pass
+                E.swallow("L1361")
         self.cancel_mix.set()
         if self._thumbjob:
             self._thumbjob.stop = True
@@ -1375,6 +1548,7 @@ def main():
     ap.add_argument("video", nargs="?")
     ap.add_argument("--launch", help="file JSON do app chính tạo (cấu hình + phụ đề hiện tại)")
     args = ap.parse_args()
+    E.install_excepthooks()
     app = QApplication(sys.argv)
     app.setStyleSheet(STYLE)
     win = EditorWindow()
